@@ -1,3 +1,5 @@
+import uuid
+from datetime import datetime, timedelta
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
@@ -80,6 +82,7 @@ class Order(BaseModel):
     actual_delivery: Optional[str] = None
     warehouse: Optional[str] = None
     category: Optional[str] = None
+    source: Optional[str] = None
 
 class DemandForecast(BaseModel):
     id: str
@@ -120,6 +123,19 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class OrderItemRequest(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+
+class CreateOrderRequest(BaseModel):
+    customer: str
+    items: List[OrderItemRequest]
+    warehouse: Optional[str] = None
+    category: Optional[str] = None
+    lead_days: int = 14
+
 # API endpoints
 @app.get("/")
 def root():
@@ -148,10 +164,16 @@ def get_orders(
     status: Optional[str] = None,
     month: Optional[str] = None
 ):
-    """Get all orders with optional filtering"""
-    filtered_orders = apply_filters(orders, warehouse, category, status)
-    filtered_orders = filter_by_month(filtered_orders, month)
-    return filtered_orders
+    """Get all orders with optional filtering.
+    Restocking orders (source='restocking') are always included regardless of
+    warehouse/category filters — they are internal orders with no warehouse affinity.
+    """
+    restocking = [o for o in orders if o.get('source') == 'restocking']
+    regular = [o for o in orders if o.get('source') != 'restocking']
+
+    filtered = apply_filters(regular, warehouse, category, status)
+    filtered = filter_by_month(filtered, month)
+    return filtered + restocking
 
 @app.get("/api/orders/{order_id}", response_model=Order)
 def get_order(order_id: str):
@@ -160,6 +182,36 @@ def get_order(order_id: str):
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     return order
+
+@app.post("/api/orders", response_model=Order)
+def create_order(request: CreateOrderRequest):
+    """Create a restocking order and append it to the in-memory orders list"""
+    now = datetime.now()
+    # uuid ensures no collision across restarts or concurrent requests
+    order_id = uuid.uuid4().hex[:12]
+    order_number = f"RST-{now.year}-{order_id[:8].upper()}"
+    total_value = round(
+        sum(item.quantity * item.unit_price for item in request.items), 2
+    )
+    # Serialize OrderItemRequest objects to plain dicts for storage and response
+    items_dict = [{"sku": i.sku, "name": i.name, "quantity": i.quantity, "unit_price": i.unit_price}
+                  for i in request.items]
+    new_order = {
+        "id": order_id,
+        "order_number": order_number,
+        "customer": request.customer,
+        "items": items_dict,
+        "status": "Processing",
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": (now + timedelta(days=request.lead_days)).strftime("%Y-%m-%dT%H:%M:%S"),
+        "total_value": total_value,
+        "actual_delivery": None,
+        "warehouse": request.warehouse,
+        "category": request.category,
+        "source": "restocking",
+    }
+    orders.append(new_order)
+    return new_order
 
 @app.get("/api/demand", response_model=List[DemandForecast])
 def get_demand_forecasts():
@@ -190,8 +242,9 @@ def get_dashboard_summary(
     # Filter inventory
     filtered_inventory = apply_filters(inventory_items, warehouse, category)
 
-    # Filter orders
-    filtered_orders = apply_filters(orders, warehouse, category, status)
+    # Filter customer orders only — restocking orders are internal and excluded from KPIs
+    customer_orders = [o for o in orders if o.get('source') != 'restocking']
+    filtered_orders = apply_filters(customer_orders, warehouse, category, status)
     filtered_orders = filter_by_month(filtered_orders, month)
 
     total_inventory_value = sum(item["quantity_on_hand"] * item["unit_cost"] for item in filtered_inventory)
@@ -303,6 +356,77 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+# In-memory tasks store (resets on server restart, like all other mock data)
+tasks_store: List[dict] = []
+
+class Task(BaseModel):
+    id: str
+    title: str
+    priority: str
+    status: str
+    dueDate: str
+
+class CreateTaskRequest(BaseModel):
+    title: str
+    priority: str
+    dueDate: str
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    """Get all tasks"""
+    return tasks_store
+
+@app.post("/api/tasks", response_model=Task)
+def create_task(request: CreateTaskRequest):
+    """Create a new task"""
+    new_task = {
+        "id": uuid.uuid4().hex[:12],
+        "title": request.title,
+        "priority": request.priority,
+        "status": "pending",
+        "dueDate": request.dueDate,
+    }
+    tasks_store.append(new_task)
+    return new_task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: str):
+    """Delete a task"""
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    tasks_store.remove(task)
+    return {"message": "Task deleted"}
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: str):
+    """Toggle a task's status between pending and completed"""
+    task = next((t for t in tasks_store if t["id"] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task["status"] = "completed" if task["status"] == "pending" else "pending"
+    return task
+
+@app.post("/api/purchase-orders", response_model=PurchaseOrder)
+def create_purchase_order(request: CreatePurchaseOrderRequest):
+    """Create a purchase order for a backlog item"""
+    backlog_item = next((b for b in backlog_items if b["id"] == request.backlog_item_id), None)
+    if not backlog_item:
+        raise HTTPException(status_code=404, detail="Backlog item not found")
+    new_po = {
+        "id": f"PO-{uuid.uuid4().hex[:8].upper()}",
+        "backlog_item_id": request.backlog_item_id,
+        "supplier_name": request.supplier_name,
+        "quantity": request.quantity,
+        "unit_cost": request.unit_cost,
+        "expected_delivery_date": request.expected_delivery_date,
+        "status": "pending",
+        "created_date": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "notes": request.notes,
+    }
+    purchase_orders.append(new_po)
+    return new_po
 
 if __name__ == "__main__":
     import uvicorn
